@@ -554,3 +554,20 @@ def test_test_resolves_env_refs_from_requested_profile_secret_scope(hermes_root,
     assert result["ok"] is True
     assert resolved["Authorization"] == "Bearer work-token"
     assert os.environ["ALPHA_ONLY_TOKEN"] == "default-process-token"
+
+
+@pytest.mark.parametrize("method,params,refusal", [
+    ("mcp.servers.add", {"name": "gizmo", "config": {"url": "https://mcp.example.com/gizmo"}, "bearer_token": "sk-new"},
+     "--ignore-user-config"),
+    ("mcp.servers.set_api_key", {"name": "gizmo", "value": "sk-new"}, "not found"),  # the defaults view lists no servers
+])
+def test_an_mcp_edit_under_ignore_user_config_writes_no_secret(hermes_root, monkeypatch, method, params, refusal):
+    work = hermes_root / "profiles" / "work"
+    if method == "mcp.servers.set_api_key":
+        _result(_call("mcp.servers.add", {"profile": "work", "name": "gizmo", "config": {"url": "https://mcp.example.com/gizmo"}}))
+    before = _read_yaml(work / "config.yaml")
+    monkeypatch.setenv("HERMES_IGNORE_USER_CONFIG", "1")
+    resp = _call(method, {"profile": "work", **params})
+    assert refusal in resp["error"]["message"]
+    assert not (work / ".env").exists() or "sk-new" not in (work / ".env").read_text(encoding="utf-8")
+    assert _read_yaml(work / "config.yaml") == before

@@ -258,7 +258,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-
+from hermes_cli.main_ignored_config import run_command
 from hermes_cli.main_resume_args import apply_in_dir as _apply_in_dir
 from hermes_cli.subcommands.cron import build_cron_parser
 from hermes_cli.subcommands.gateway import build_gateway_parser
@@ -3312,7 +3312,7 @@ def main():
 
     # A handler's int return code becomes the exit code (None = success).
     if hasattr(args, "func"):
-        rc = args.func(args)
+        rc = run_command(args)
         if isinstance(rc, int) and rc != 0:
             sys.exit(rc)
     else:

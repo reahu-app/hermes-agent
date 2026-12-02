@@ -39,6 +39,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES
 from hermes_cli.config import load_config
+from hermes_cli.config_backend import ConfigIgnoredError, user_config_ignored
 from hermes_cli.version_info import get_version_info
 
 try:
@@ -414,6 +415,17 @@ from hermes_cli.web_server_dashboard import (
     PluginApiWebSocketGate, _plugin_api_name, _plugin_api_request_refused,
 )
 from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
+
+
+@app.middleware("http")
+async def _ignored_config_write_gate(request: Request, call_next):
+    """Under ``--ignore-user-config`` the pages show and send back the defaults view, so every
+    changing API request answers 409 before its route touches ``.env``, a provider file or an
+    install. Registered before the auth middlewares, so it runs after them."""
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith("/api/") \
+            and user_config_ignored():
+        return JSONResponse(status_code=409, content={"detail": str(ConfigIgnoredError())})
+    return await call_next(request)
 
 
 @app.middleware("http")

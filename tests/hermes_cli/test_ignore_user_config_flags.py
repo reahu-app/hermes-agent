@@ -218,6 +218,124 @@ class TestSharedDefaults:
 
 
 
+_USER_FILE = """# mine
+delegation:
+  max_iterations: 7
+display:
+  skin: ares
+mcp_servers:
+  notes:
+    command: notes-mcp
+"""
+
+
+class TestIgnoreUserConfigInSharedLoaders:
+    """``--ignore-user-config`` is a property of the process: the merged loaders serve the code
+    defaults, and config writes are refused."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "config.yaml").write_text(_USER_FILE, encoding="utf-8")
+        monkeypatch.setenv("HERMES_IGNORE_USER_CONFIG", "1")
+        return tmp_path
+
+    def test_every_loader_skips_the_user_file(self, home):
+        from agent.subagents.config import _load_config as delegation_config
+        from hermes_cli.config import load_config, load_config_readonly, read_raw_config
+        from hermes_cli.config_effective import load_user_config_effective
+
+        for loaded in (load_config(), load_config_readonly()):
+            assert loaded["delegation"]["max_iterations"] == _default("delegation", "max_iterations")
+            assert loaded["display"]["skin"] == _default("display", "skin")
+            assert "notes" not in (loaded.get("mcp_servers") or {})
+        assert read_raw_config()["delegation"]["max_iterations"] == 7  # the write-back view is the file
+        assert "delegation" not in load_user_config_effective()
+        assert delegation_config()["max_iterations"] == _default("delegation", "max_iterations")
+
+    @pytest.mark.parametrize("write", ["save_config", "atomic_config_replace", "set_config_value"])
+    def test_every_config_write_is_refused(self, home, write):
+        from hermes_cli import config as config_mod
+        from hermes_cli.config_backend import ConfigIgnoredError
+
+        cfg = config_mod.load_config()
+        cfg["stt"]["enabled"] = True
+        with pytest.raises(ConfigIgnoredError):
+            {"save_config": lambda: config_mod.save_config(cfg),
+             "atomic_config_replace": lambda: config_mod.atomic_config_replace(home / "config.yaml", cfg),
+             "set_config_value": lambda: config_mod.set_config_value("display.compact", "true")}[write]()
+        assert (home / "config.yaml").read_text(encoding="utf-8") == _USER_FILE
+
+    def test_a_provider_switch_is_refused_before_auth_json(self, home):
+        from hermes_cli.auth import _update_config_for_provider
+        from hermes_cli.config_backend import ConfigIgnoredError
+
+        with pytest.raises(ConfigIgnoredError):
+            _update_config_for_provider("openrouter", "https://openrouter.ai/api/v1")
+        assert not (home / "auth.json").exists()
+        assert (home / "config.yaml").read_text(encoding="utf-8") == _USER_FILE
+
+    @pytest.mark.parametrize("argv,runs", [
+        (["tools", "disable", "web"], False),
+        (["config", "set", "display.compact", "true"], False),
+        (["doctor", "--fix"], False),
+        (["config", "get", "display.compact"], True),
+        (["doctor"], True),
+        (["gateway", "run"], True),
+        (["dashboard"], True),
+    ])
+    def test_only_commands_that_leave_config_alone_run(self, home, capsys, argv, runs):
+        from hermes_cli.main import _build_cli_parser
+        from hermes_cli.main_ignored_config import run_command
+
+        parser, _subparsers = _build_cli_parser()
+        args = parser.parse_args(argv)
+        ran = []
+        args.func = ran.append
+        if runs:
+            run_command(args)
+        else:
+            with pytest.raises(SystemExit) as exit_info:
+                run_command(args)
+            assert exit_info.value.code == 1
+            assert "--ignore-user-config" in capsys.readouterr().err
+        assert ran == ([args] if runs else [])
+
+    @pytest.mark.parametrize("method,path,body", [
+        ("put", "/api/config", {"config": {"display": {"compact": True}}}),
+        ("post", "/api/providers/custom-endpoints",
+         {"name": "box", "base_url": "http://box:8000/v1", "model": "m", "api_key": "sk-new", "discover_models": False}),
+    ])
+    def test_dashboard_changes_are_refused_before_their_route_runs(self, home, method, path, body):
+        from starlette.testclient import TestClient
+        from hermes_cli.web_server import _SESSION_HEADER_NAME, _SESSION_TOKEN, app
+
+        client = TestClient(app)
+        client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
+        assert client.get("/api/config").status_code == 200
+        response = getattr(client, method)(path, json=body)
+        assert response.status_code == 409, response.text
+        assert "--ignore-user-config" in response.json()["detail"]
+        assert (home / "config.yaml").read_text(encoding="utf-8") == _USER_FILE
+        assert not (home / ".env").exists()
+
+    def test_a_classic_chat_setting_says_it_was_not_saved(self, home, capsys):
+        from cli import save_config_value
+
+        assert save_config_value("display.battery", True) is False
+        assert "--ignore-user-config" in capsys.readouterr().out
+        assert (home / "config.yaml").read_text(encoding="utf-8") == _USER_FILE
+
+    def test_migrations_leave_the_ignored_file_alone(self, home):
+        from hermes_cli.config import migrate_config
+
+        before = (home / "config.yaml").read_bytes()
+        results = migrate_config(interactive=False, quiet=True)
+        assert (home / "config.yaml").read_bytes() == before
+        assert results.get("failed_step") is None
+        assert any("--ignore-user-config" in w for w in results["warnings"])
+
+
 @pytest.mark.parametrize("limit,label", [(19, "19"), (None, "unlimited")])
 def test_classic_config_renders_the_resolved_budget(capsys, limit, label):
     from datetime import datetime

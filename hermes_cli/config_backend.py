@@ -172,6 +172,25 @@ class ConfigValueError(ConfigWriteError):
         super().__init__(message, code=code)
 
 
+def user_config_ignored() -> bool:
+    """``--ignore-user-config`` / ``HERMES_IGNORE_USER_CONFIG=1``."""
+    return os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1"
+
+
+class ConfigIgnoredError(ConfigWriteError):
+    """A config write while :func:`user_config_ignored`: its caller edited the defaults view the
+    loaders serve then, not the file."""
+
+    def __init__(self) -> None:
+        super().__init__("config.yaml is ignored in this run (--ignore-user-config, --safe-mode): "
+                         "start Hermes without it to change settings", code="config_ignored")
+
+
+def refuse_ignored_write() -> None:
+    if user_config_ignored():
+        raise ConfigIgnoredError()
+
+
 def drop_other_access(path: Path) -> None:
     """Strip world bits from a just-written config file (#59726).
 
@@ -497,6 +516,7 @@ def config_exists(config_path: PathLike) -> bool:
 
 def write_config_document(config_path: PathLike, document: dict, *, extra_content_on_create: Optional[str] = None) -> None:
     """Replace a config file's document (comment-preserving merge for the file backend)."""
+    refuse_ignored_write()
     backend, home = _route(config_path)
     backend.write_changes(home, Changes(document=document, extra_content_on_create=extra_content_on_create))
 
@@ -519,6 +539,7 @@ def write_config_keys(config_path: PathLike, updates: Mapping[str, Any]) -> None
     A remote backend sends them as one CAS PATCH, so a refusal of any of them (a lock, a value
     check) changes none of them: a grouped edit such as a model switch (default + provider + ...)
     never lands half-applied. The file backend applies them key by key, as before."""
+    refuse_ignored_write()
     _refuse_redacted_sets(config_path, {k: v for k, v in updates.items() if v is not None})
     backend, home = _route(config_path)
     backend.write_changes(home, Changes(set={k: v for k, v in updates.items() if v is not None},
@@ -596,6 +617,7 @@ def write_changes(config_path: PathLike, changes: Changes) -> None:
     """One :class:`Changes` write. Unlike :func:`write_config_keys`, a ``None`` in ``set`` stores
     an explicit null (Remote Config: "no value", masking an inherited scalar); the file backend
     writes it as YAML null."""
+    refuse_ignored_write()
     _refuse_redacted_sets(config_path, changes.set)
     backend, home = _route(config_path)
     backend.write_changes(home, changes)
