@@ -26,7 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
@@ -34,7 +34,7 @@ from hermes_constants import get_hermes_home
 
 SCHEMA = "hermes.skill_shadow/1"
 
-FLAG_DEFAULTS: Dict[str, bool] = {
+FLAG_DEFAULTS: dict[str, bool] = {
     "UIC_SKILL_SHADOW": False,          # log-only shadow observation (master)
     "UIC_SKILL_SHADOW_PROMOTE": False,  # trap: promotion has no env path, ever
 }
@@ -58,7 +58,7 @@ def enabled(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
     return raw in _TRUTHY
 
 
-def enforce_law(env: Optional[Mapping[str, str]] = None) -> Dict[str, bool]:
+def enforce_law(env: Optional[Mapping[str, str]] = None) -> dict[str, bool]:
     """Validate flag combinations. Returns the resolved state dict.
 
     Rules:
@@ -153,7 +153,7 @@ def run_shadow(
         return baseline_fn(*args, **kwargs)
 
     observations = Path(observations) if observations else default_observations_path()
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     baseline_result = baseline_fn(*args, **kwargs)
 
     candidate_error = None

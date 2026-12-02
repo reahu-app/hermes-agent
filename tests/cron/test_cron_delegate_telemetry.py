@@ -141,7 +141,7 @@ def test_rescan_is_idempotent_and_updates_outcomes_in_place(monkeypatch, tmp_pat
 
 
 def test_daily_counts_roll_up_dispatches_failures_and_families(monkeypatch, tmp_path):
-    db_path = _point_db(monkeypatch, tmp_path)
+    _point_db(monkeypatch, tmp_path)
     cache = tmp_path / "cache" / "delegation" / "live"
     deleg = _make_delegation(
         cache, "deleg_9a8b7c",

@@ -322,7 +322,7 @@ def resolve_proposal(
     row is never edited."""
     status = str(status or "").strip()
     if status not in RESOLVED_STATUSES:
-        raise ValueError("status must be one of %s" % (RESOLVED_STATUSES,))
+        raise ValueError(f"status must be one of {RESOLVED_STATUSES}")
     row = {
         "schema": SCHEMA, "scope": SCOPE, "ts": _now_iso(),
         "kind": KIND_RESOLUTION, "status": status,

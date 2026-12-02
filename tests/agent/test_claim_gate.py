@@ -65,7 +65,7 @@ def test_ledger_append_only_and_claim_id_stable(tmp_path):
     ledger = tmp_path / "claim_gate.jsonl"
 
     first = cg.gate_claim("workflow change cuts p95 latency", 2, ledger=ledger)
-    second = cg.gate_claim("workflow change cuts p95 latency", 2, ledger=ledger, source="bench")
+    cg.gate_claim("workflow change cuts p95 latency", 2, ledger=ledger, source="bench")
     cg.gate_claim("different claim entirely", 12, evidence={"n": 12}, ledger=ledger)
 
     rows = cg.read_ledger(ledger)

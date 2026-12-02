@@ -41,7 +41,7 @@ def _parse_n(n: Any) -> int:
         value = int(n)
     except (TypeError, ValueError):
         return 0
-    return value if value > 0 else 0
+    return max(0, value)
 
 
 def _claim_id(claim: str) -> str:
@@ -69,12 +69,12 @@ def gate_claim(
     claim: str,
     n: Any,
     *,
-    evidence: Optional[Dict[str, Any]] = None,
+    evidence: Optional[dict[str, Any]] = None,
     min_n: int = DEFAULT_MIN_N,
     source: Optional[str] = None,
     ledger: Optional[Path] = None,
     now: Optional[str] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Evaluate one claim against the n-gate and append ONE row to the append-only ledger.
 
     Returns ``{'emitted': True, 'reason': <why not accepted or None>, 'record': <row>}``:
@@ -122,7 +122,7 @@ def gate_claim(
     return {"emitted": True, "reason": reason, "record": row}
 
 
-def read_ledger(ledger: Optional[Path] = None, limit: int = 200) -> list[Dict[str, Any]]:
+def read_ledger(ledger: Optional[Path] = None, limit: int = 200) -> list[dict[str, Any]]:
     """Return the last ``limit`` ledger rows (oldest first within the window)."""
     ledger = Path(ledger) if ledger else default_ledger()
     if not ledger.is_file():
