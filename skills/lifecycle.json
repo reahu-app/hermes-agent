@@ -1,0 +1,19 @@
+{
+  "schema": "knowledge-lifecycle-v1",
+  "states": [
+    "experimental",
+    "candidate",
+    "validated",
+    "rejected"
+  ],
+  "convention": "untracked files are reported as untracked; no default label is written or inferred",
+  "entries": [
+    {
+      "path": "software-development/systematic-debugging/SKILL.md",
+      "state": "candidate",
+      "set_by": "uic-p3",
+      "set_date": "2026-12-02",
+      "reason": "v1.2.0 formalization: Phase-4 step-6 records causal chains; slice-1 C6 gate-fix episode verified; controlled run 14/14"
+    }
+  ]
+}
