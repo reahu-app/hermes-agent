@@ -1,7 +1,7 @@
 ---
 name: systematic-debugging
 description: "4-phase root cause debugging: understand bugs before fixing."
-version: 1.1.0
+version: 1.2.0
 author: Hermes Agent (adapted from obra/superpowers)
 license: MIT
 platforms: [linux, macos, windows]
@@ -315,6 +315,35 @@ pytest tests/ -q
 **Discuss with the user before attempting more fixes.**
 
 This is NOT a failed hypothesis — this is a wrong architecture.
+
+### 6. Record the Causal Chain
+
+After a verified fix, persist the debugging episode as a structured causal-model
+artifact with the existing `agent.causal_chains` store (same store idioms as
+`cron.incidents`; signature-deduplicated; never auto-deleted):
+
+```python
+from agent import causal_chains
+chain_id, stage = causal_chains.record_chain(
+    source="syst-debugging",              # short origin tag
+    symptom="<observed failure>",          # what was seen
+    cause="<root cause>",                  # what inspection found
+    fix="<the single fix>",                # what changed
+    evidence_path="<path to the proof>",   # test file, report, or commit
+)
+# stage: observed -> inspected -> verified (verified requires fix + evidence_path)
+```
+
+Rules:
+
+- **Default OFF:** only record when `UIC_CAUSAL_RECORD=1` is set (operator
+  gate, mirrors the B2 decision-hook pattern). Skip silently otherwise.
+- For controlled/non-production runs, point `CAUSAL_DB_FILE` at a scratch
+  path first so the live `state/causal_chains.db` is never touched.
+- Advancement is evidence-gated: a fix without an evidence path never
+  verifies. Record the honest stage you actually reached — an unresolved
+  bug stays `observed`/`inspected`, which is the point.
+- Chains never regress and the same symptom dedups to one chain.
 
 ---
 
