@@ -824,6 +824,21 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # prefix then stays byte-identical across every profile (and home) on the host.
     volatile_parts.append(_active_profile_line(agent))
     volatile_parts.append(_timestamp_line(agent))
+    # UIC advisory context (the §6 one-shared-path): the single gated injection
+    # point for every wired UIC capability surface. build_uic_context is
+    # default-OFF (HERMES_UIC_CONTEXT_ENABLED), per-section fail-open and
+    # advisory-only; with the flag unset it returns None and this tier stays
+    # byte-identical to pre-UIC. Placed before the renderer-owned runtime anchor
+    # so no UIC prose trails it.
+    try:
+        from agent.uic_context import build_uic_context
+
+        uic_context_part = build_uic_context(agent)
+    except Exception:
+        logger.debug("uic: context injection failed (fail-open)", exc_info=True)
+        uic_context_part = None
+    if uic_context_part:
+        volatile_parts.append(uic_context_part)
     # Keep the renderer-owned runtime anchor after all user/plugin prose so quoted
     # host examples cannot shadow it during persisted-prompt validation.
     if environment_hints:

@@ -50,6 +50,45 @@ class ApiErrorVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+def _record_uic_chain(
+    trigger: str,
+    api_error: Any,
+    classified: Any = None,
+    fix: Any = None,
+) -> None:
+    """Record one UIC causal-chain row for a transport recovery (advisory-only).
+
+    Producer side of the §6 one-shared-path: writes into the
+    ``state/causal_chains.db`` ledger via ``agent.causal_chains.record_chain``;
+    the consumer side surfaces counts through ``agent.uic_context``. Gated by
+    ``HERMES_UIC_CHAINS_ENABLED`` (default OFF → zero side effects) and
+    fail-open: telemetry must never alter recovery behavior.
+    """
+    try:
+        from agent.uic_context import CHAIN_ENV_FLAG, env_flag_enabled
+
+        if not env_flag_enabled(CHAIN_ENV_FLAG):
+            return
+        from agent.causal_chains import record_chain
+
+        if classified is not None:
+            reason = getattr(classified, "reason", None)
+            reason_value = getattr(reason, "value", reason)
+            symptom = (
+                f"{type(api_error).__name__}|reason={reason_value}"
+                f"|status={getattr(classified, 'status_code', None)}"
+            )
+            cause = f"classified:{reason_value}"
+        else:
+            symptom = f"{type(api_error).__name__}|{str(api_error)[:160]}"
+            cause = None  # unclassified: the chain honestly stays at 'observed'
+        record_chain(
+            source=f"turn_api_error:{trigger}", symptom=symptom, cause=cause, fix=fix
+        )
+    except Exception:
+        logger.debug("uic: causal-chain record skipped (fail-open)", exc_info=True)
+
+
 def handle_api_error(
     agent: Any, *, api_error: Any, _retry: Any, thinking_spinner: Any, messages: Any,
     api_messages: Any, api_kwargs: Any, system_message: Any, active_system_prompt: Any,
@@ -80,6 +119,9 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    # UIC advisory telemetry (§6 one-shared-path): observe the symptom entering
+    # the pre-classification recovery path. Default OFF + fail-open (§12).
+    _record_uic_chain("recover_before_classification", api_error)
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,
@@ -147,6 +189,13 @@ def handle_api_error(
         reason=classified.reason.value,
     )
 
+    # UIC advisory telemetry (§6 one-shared-path): the classifier's reason
+    # becomes the chain's 'cause'; default OFF + fail-open (telemetry never
+    # gates recovery).
+    _record_uic_chain(
+        "recover_after_classification", api_error, classified=classified,
+        fix="recover_after_classification",
+    )
     _recovered, recovered_with_pool = recover_after_classification(
         agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
         messages=messages, api_messages=api_messages,
