@@ -12,6 +12,7 @@ gate reports ``no_data``, never an empty success), and operator-only resolution.
 import json
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -213,3 +214,278 @@ def test_resolve_proposal_is_operator_only_and_guarded(monkeypatch, tmp_path):
         assert raised, f"status={bad!r} must be rejected"
     # resolve_proposal is the ONLY write API beyond sweep — module has no activation function.
     assert not hasattr(wave_metacognition, "apply") and not hasattr(wave_metacognition, "activate")
+
+
+# ---------------------------------------------------------------------------
+# FINDING-1 (U-X2) — terminal-status propagation, ported from the trading B2
+# proposal-lifecycle pattern (tests/test_metacognition_lifecycle.py,
+# "event-time-ordered openness"). Openness is derived from the ledger in
+# recorded event-time order (file position as tiebreak): a KIND_RESOLUTION row
+# (rejected / applied_by_operator / superseded) closes its own proposal_id, so
+# a resolved proposal is never re-emitted as an open scaffold by age alone
+# within COOLDOWN_DAYS; a later-event-time PROPOSED scaffold row is a
+# genuinely NEW instance (resolve-then-rediscuss); unresolved proposals keep
+# the cooldown. Row-level fixtures mirror the reference battery's _creation /
+# _resolution shape; live state is never touched (tmp_path ledger only).
+
+
+def _ts(*, days_ago: float = 0.0, hours_ago: float = 0.0) -> str:
+    t = datetime.now(UTC) - timedelta(days=days_ago, hours=hours_ago)
+    return t.isoformat()
+
+
+def _scaffold_row(pid: str, ts: str, *, status: str | None = wave_metacognition.STATUS_PROPOSED):
+    return {
+        "schema": wave_metacognition.SCHEMA, "scope": wave_metacognition.SCOPE,
+        "ts": ts, "kind": wave_metacognition.KIND_SCAFFOLD, "status": status,
+        "proposal_id": pid, "scaffold_text": f"PROPOSED scaffold for {pid}",
+        "evidence": {"n_terminal": 12, "failed": 6, "failure_rate": 0.5},
+    }
+
+
+def _resolution_row(pid: str, status: str, ts: str):
+    return {
+        "schema": wave_metacognition.SCHEMA, "scope": wave_metacognition.SCOPE,
+        "ts": ts, "kind": wave_metacognition.KIND_RESOLUTION, "status": status,
+        "proposal_id": pid, "resolved_by": "operator", "reason": "lifecycle-battery",
+    }
+
+
+def _assessment_row(pid: str, ts: str):
+    return {
+        "schema": wave_metacognition.SCHEMA, "scope": wave_metacognition.SCOPE,
+        "ts": ts, "kind": wave_metacognition.KIND_ASSESSMENT, "status": "proposed",
+        "proposal_id": pid, "assessment": {"wave_id": pid},
+    }
+
+
+def _write_rows(ledger: Path, rows) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def _append_rows(ledger: Path, rows) -> None:
+    with ledger.open("a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def _latest_open(ledger: Path, *, now_ts: float | None = None):
+    rows = wave_metacognition._read_rows(ledger)
+    return wave_metacognition._open_scaffold(
+        rows, now_ts=now_ts if now_ts is not None else time.time())
+
+
+def _ledger_rows(ledger: Path):
+    return [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+
+
+# ---- required matrix (1)/(4): rejected not re-emitted by age; unresolved still suppressed
+def test_finding1_unresolved_proposal_still_suppressed_within_window(monkeypatch, tmp_path):
+    ledger = _ledger(tmp_path)
+    pid = "wrs_unresolved0"
+    _write_rows(ledger, [_scaffold_row(pid, _ts(days_ago=6))])
+    monkeypatch.setenv(wave_metacognition.DECISION_HOOK_ENV, "1")
+    best = _latest_open(ledger)
+    assert best is not None and best["proposal_id"] == pid
+    advisory = wave_metacognition.active_scaffold(ledger, now_ts=time.time())
+    assert advisory is not None and advisory["proposal_id"] == pid
+
+
+def test_finding1_rejected_proposal_not_re_emitted_by_age_alone_within_window(monkeypatch, tmp_path):
+    ledger = _ledger(tmp_path)
+    pid = "wrs_rejected00"
+    _write_rows(ledger, [_scaffold_row(pid, _ts(days_ago=1))])
+    assert _latest_open(ledger) is not None  # unresolved: suppressed by age, as before
+    _append_rows(ledger, [_resolution_row(pid, "rejected", _ts())])
+    # The rejection — not the passage of time — is what must lift the suppression.
+    assert _latest_open(ledger) is None, "rejected proposal must not re-open by age alone"
+    monkeypatch.setenv(wave_metacognition.DECISION_HOOK_ENV, "1")
+    assert wave_metacognition.active_scaffold(ledger, now_ts=time.time()) is None
+    rows = _ledger_rows(ledger)
+    assert rows[0]["status"] == wave_metacognition.STATUS_PROPOSED  # original never edited
+
+
+# ---- required matrix (3): accepted proposal stays closed
+def test_finding1_accepted_proposal_stays_closed(monkeypatch, tmp_path):
+    ledger = _ledger(tmp_path)
+    pid = "wrs_accepted0"
+    _write_rows(ledger, [_scaffold_row(pid, _ts(days_ago=1))])
+    _append_rows(ledger, [_resolution_row(pid, "applied_by_operator", _ts())])
+    monkeypatch.setenv(wave_metacognition.DECISION_HOOK_ENV, "1")
+    assert _latest_open(ledger) is None
+    assert wave_metacognition.active_scaffold(ledger, now_ts=time.time()) is None
+    assert _ledger_rows(ledger)[0]["status"] == wave_metacognition.STATUS_PROPOSED
+
+
+def test_finding1_superseded_proposal_stays_closed(tmp_path):
+    ledger = _ledger(tmp_path)
+    pid = "wrs_supersede"
+    _write_rows(ledger, [_scaffold_row(pid, _ts(days_ago=1))])
+    _append_rows(ledger, [_resolution_row(pid, "superseded", _ts())])
+    assert _latest_open(ledger) is None
+
+
+# ---- required matrix (2): new post-resolution scaffold IS emitted (full sweep flow)
+def test_finding1_rejection_frees_a_new_sweep_emission_resolve_then_rediscuss(monkeypatch, tmp_path):
+    _point_db(monkeypatch, tmp_path)
+    cache = tmp_path / "cache" / "delegation" / "live"
+    ledger = _ledger(tmp_path)
+    _seed_fleet(cache, n_waves=3, n_failed_per_wave=2, n_completed_per_wave=2)
+
+    now = time.time()
+    r1 = wave_metacognition.sweep(ledger, cache_dir=cache, now_ts=now)
+    assert r1["scaffold"]["emitted"] is True
+    pid1 = r1["scaffold"]["proposal_id"]
+
+    # Unresolved: the 7-day suppression holds.
+    r2 = wave_metacognition.sweep(ledger, cache_dir=cache, now_ts=now + 60)
+    assert r2["scaffold"] == {"emitted": False, "reason": "cooldown", "proposal_id": pid1}
+
+    # Operator rejects; evidence drifts (one more failed child) so the fresh
+    # emission is a genuinely different proposal, not a stale replay.
+    wave_metacognition.resolve_proposal(pid1, "rejected", ledger=ledger)
+    _make_wave(cache, "deleg_extra", [("error", "error"), ("completed", "completed")])
+    r3 = wave_metacognition.sweep(ledger, cache_dir=cache, now_ts=now + 120)
+    assert r3["scaffold"]["emitted"] is True, "rejection must lift the 7-day suppression"
+    pid3 = r3["scaffold"]["proposal_id"]
+    assert pid3 != pid1
+
+    # The new instance re-arms its own cooldown window (cooldown never disabled).
+    r4 = wave_metacognition.sweep(ledger, cache_dir=cache, now_ts=now + 180)
+    assert r4["scaffold"] == {"emitted": False, "reason": "cooldown", "proposal_id": pid3}
+
+    # Append-only: originals intact, exactly one resolution row.
+    rows = _ledger_rows(ledger)
+    scaffolds = [r for r in rows if r["kind"] == wave_metacognition.KIND_SCAFFOLD]
+    resolutions = [r for r in rows if r["kind"] == wave_metacognition.KIND_RESOLUTION]
+    assert len(scaffolds) == 2 and len(resolutions) == 1
+    assert [s["status"] for s in scaffolds] == ["proposed", "proposed"]
+
+
+def test_finding1_untimeable_fleet_proposal_untouched_by_resolution_of_another_pid(monkeypatch, tmp_path):
+    """Resolution binds to its own proposal_id only (interleaved ids + an
+    assessment row that must not participate in the scaffold lifecycle)."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [
+        _scaffold_row("wrs_aaa", _ts(days_ago=1)),
+        _scaffold_row("wrs_bbb", _ts(days_ago=1)),
+        _assessment_row("wss_wave_000000", _ts()),
+        _resolution_row("wrs_bbb", "rejected", _ts()),
+        _resolution_row("wss_wave_000000", "rejected", _ts()),
+    ])
+    monkeypatch.setenv(wave_metacognition.DECISION_HOOK_ENV, "1")
+    best = _latest_open(ledger)
+    assert best is not None and best["proposal_id"] == "wrs_aaa"
+    advisory = wave_metacognition.active_scaffold(ledger, now_ts=time.time())
+    assert advisory is not None and advisory["proposal_id"] == "wrs_aaa"
+
+
+# ---- event-time-ordered openness (TR pattern port)
+def test_finding1_out_of_order_merged_ledger_resolution_still_wins(tmp_path):
+    """A resolution whose event time is LATER than its proposal's but filed
+    BEFORE it (merged-ledger segment) must still close the pid."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [
+        _resolution_row("wrs_ooo", "rejected", _ts(hours_ago=-1)),  # event T+1h
+        _scaffold_row("wrs_ooo", _ts()),                            # event T
+    ])
+    assert _latest_open(ledger) is None, "resolution must reconcile despite file order"
+
+
+def test_finding1_stale_tail_resurrection_is_ignored(tmp_path):
+    """A duplicate PROPOSED row carrying the ORIGINAL (older) event time,
+    appended after the resolution, must not resurrect the pid."""
+    ledger = _ledger(tmp_path)
+    t0, t1 = _ts(hours_ago=2), _ts(hours_ago=1)
+    _write_rows(ledger, [
+        _scaffold_row("wrs_stale", t0),
+        _resolution_row("wrs_stale", "rejected", t1),
+        _scaffold_row("wrs_stale", t0),  # stale copy at the physical tail
+    ])
+    assert _latest_open(ledger) is None
+
+
+def test_finding1_equal_ts_tie_honors_file_position(tmp_path):
+    same = _ts()
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [
+        _resolution_row("wrs_tie", "rejected", same),
+        _scaffold_row("wrs_tie", same),  # filed later: latest event, indistinguishable re-emission
+    ])
+    best = _latest_open(ledger)
+    assert best is not None and best["proposal_id"] == "wrs_tie"
+
+
+def test_finding1_untimeable_resolution_cannot_supersede_known_ts_proposal(tmp_path):
+    """Honesty invariant: an untimeable resolution is never fabricated into a
+    'subsequent' event; the proposal stays open (fail-open)."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [
+        _scaffold_row("wrs_utime", _ts()),
+        _resolution_row("wrs_utime", "rejected", ""),  # no recorded event time
+    ])
+    best = _latest_open(ledger)
+    assert best is not None and best["proposal_id"] == "wrs_utime"
+
+
+def test_finding1_repeated_resolution_events_close_and_history_grows(tmp_path):
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [_scaffold_row("wrs_repeat", _ts(days_ago=1))])
+    _append_rows(ledger, [
+        _resolution_row("wrs_repeat", "rejected", _ts()),
+        _resolution_row("wrs_repeat", "rejected", _ts()),
+        _resolution_row("wrs_repeat", "superseded", _ts()),
+    ])
+    assert _latest_open(ledger) is None
+    assert len(_ledger_rows(ledger)) == 4  # append-only history grows
+
+
+def test_finding1_later_ts_proposed_row_is_a_genuinely_new_instance(tmp_path):
+    """A later-event-time PROPOSED row re-opens the pid after resolution —
+    and the new instance is independently resolvable."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [
+        _scaffold_row("wrs_newinst", _ts(hours_ago=2)),
+        _resolution_row("wrs_newinst", "rejected", _ts(hours_ago=1)),
+        _scaffold_row("wrs_newinst", _ts()),  # fresh instance, later event time
+    ])
+    best = _latest_open(ledger)
+    assert best is not None and best["proposal_id"] == "wrs_newinst"
+    _append_rows(ledger, [_resolution_row("wrs_newinst", "superseded", _ts())])
+    assert _latest_open(ledger) is None, "new instance must be resolvable on its own"
+
+
+def test_finding1_unknown_status_fails_closed(tmp_path):
+    """A typo'd resolution never counts as proposed, and a scaffold row with a
+    missing status cannot open the pid (fails closed, like B2)."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [_scaffold_row("wrs_typo", _ts(days_ago=1))])
+    _append_rows(ledger, [_resolution_row("wrs_typo", "reject", _ts())])  # typo
+    assert _latest_open(ledger) is None, "unknown status must never count as proposed"
+
+    ledger2 = _ledger(tmp_path / "l2")
+    _write_rows(ledger2, [_scaffold_row("wrs_nost", _ts(days_ago=1), status=None)])
+    assert _latest_open(ledger2) is None
+
+
+def test_finding1_malformed_line_is_skipped_never_resolving(tmp_path):
+    """A truncated resolution line carries no evidence: the proposal must
+    remain open (data loss must not silently resolve a pid)."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [_scaffold_row("wrs_trunc", _ts(days_ago=1))])
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write('{"proposal_id": "wrs_trunc", "status": "rejected", TRUNC\n')
+    best = _latest_open(ledger)
+    assert best is not None and best["proposal_id"] == "wrs_trunc"
+
+
+def test_finding1_unresolved_proposal_outside_window_no_longer_blocks(tmp_path):
+    """Window expiry is preserved: an old unresolved scaffold is not returned,
+    so a new emission is allowed once COOLDOWN_DAYS have passed."""
+    ledger = _ledger(tmp_path)
+    _write_rows(ledger, [_scaffold_row("wrs_expired", _ts(days_ago=8))])
+    assert wave_metacognition._read_rows(ledger)  # row present
+    assert _latest_open(ledger) is None  # age > COOLDOWN_SECONDS: window expired

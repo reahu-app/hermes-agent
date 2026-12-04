@@ -20,7 +20,10 @@ else — there is no apply/enable function by design), no auto-activation (``act
 is gated by ``HERMES_C06_DECISION_HOOK``, default OFF: flag OFF → ``None``, decide-time
 behavior unchanged), honesty (unknown stays unknown), abstention first-class (the scaffold
 text explicitly names "dispatch nothing" as a valid decision). Resolution is operator-only
-(``resolve_proposal``; statuses rejected/applied_by_operator/superseded).
+(``resolve_proposal``; statuses rejected/applied_by_operator/superseded). Terminal status
+propagates in event-time order (B2 FINDING-1 lifecycle): a resolution closes its own
+``proposal_id`` and lifts the ``COOLDOWN_DAYS`` suppression — a rejected proposal frees a
+NEW scaffold to be raised (resolve-then-rediscuss), an unresolved one keeps the cooldown.
 
 No network, no LLM, no side effects beyond ledger appends. Rollback = proposal-only mode:
 delete the ledger file and unset the flag; nothing else depends on it.
@@ -161,21 +164,61 @@ def _proposal_id(prefix: str, seed: dict[str, Any]) -> str:
     return f"{prefix}_{hashlib.sha256(blob).hexdigest()[:12]}"
 
 
+_TS_UNKNOWN = float("-inf")  # untimeable events sort before any known event time
+
+
+def _event_ts(row: dict[str, Any]) -> Optional[float]:
+    """Recorded event time of a ledger row as epoch seconds (a naive ts reads as local
+    wall time, matching how rows are written), or ``None`` when absent/unparseable —
+    unknown stays unknown, never fabricated (B2 lifecycle honesty)."""
+    ts_text = str(row.get("ts") or "")
+    if not ts_text:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(ts_text).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _open_scaffold(rows: list[dict[str, Any]], *, now_ts: Optional[float]) -> Optional[dict[str, Any]]:
-    """Latest still-open (PROPOSED) scaffold, for cooldown dedup; ``now_ts`` bounds the window."""
+    """Latest still-open (PROPOSED) scaffold, for cooldown dedup; ``now_ts`` bounds the window.
+
+    Openness is event-time-ordered (B2 proposal-lifecycle pattern, FINDING-1): the
+    effective latest lifecycle event per ``proposal_id`` — ``KIND_SCAFFOLD`` or
+    ``KIND_RESOLUTION`` rows, ordered by recorded ``ts`` with file position as tiebreak —
+    decides. Terminal status propagates: a resolution row (rejected /
+    applied_by_operator / superseded) closes its own ``proposal_id`` only, so a resolved
+    proposal is never re-emitted as an open scaffold by age alone within
+    ``COOLDOWN_SECONDS``; a LATER-event-time PROPOSED scaffold row re-opens the id as a
+    genuinely new instance (resolve-then-rediscuss). Untimeable rows order by file
+    position among themselves but never supersede a known event time, and unknown
+    statuses fail closed (never counted as proposed). An unparseable-ts scaffold that
+    survives reconciliation is still treated as open (conservative cooldown)."""
     import time as _time
 
     if now_ts is None:
         now_ts = _time.time()
+    latest: dict[str, tuple[tuple[float, int], dict[str, Any]]] = {}
+    for pos, row in enumerate(rows):
+        if row.get("malformed") or row.get("kind") not in (KIND_SCAFFOLD, KIND_RESOLUTION):
+            continue
+        pid = row.get("proposal_id")
+        if not pid:
+            continue
+        ts = _event_ts(row)
+        key = (_TS_UNKNOWN if ts is None else ts, pos)
+        prev = latest.get(pid)
+        if prev is None or key > prev[0]:
+            latest[pid] = (key, row)
     best: Optional[dict[str, Any]] = None
-    for row in rows:
-        if row.get("malformed") or row.get("kind") != KIND_SCAFFOLD:
-            continue
-        if row.get("status") != STATUS_PROPOSED:
-            continue
-        ts = str(row.get("ts") or "")
-        if best is None or ts > str(best.get("ts") or ""):
-            best = row
+    best_key: Optional[tuple[float, int]] = None
+    for key, row in latest.values():
+        if row.get("kind") != KIND_SCAFFOLD or row.get("status") != STATUS_PROPOSED:
+            continue  # terminal / non-proposed latest event: closed (fails closed)
+        if best_key is None or key > best_key:
+            best, best_key = row, key
     if best is None:
         return None
     ts_text = str(best.get("ts") or "")
@@ -319,7 +362,8 @@ def resolve_proposal(
 ) -> dict[str, Any]:
     """Operator-only resolution. Guarded: an unknown/PROPOSED status raises ``ValueError``
     (nothing silently rewrites the ledger). Appends a resolution row; the original proposal
-    row is never edited."""
+    row is never edited. Terminal status propagates: the resolution closes its id for
+    cooldown/advisory purposes in event-time order, freeing a NEW scaffold proposal."""
     status = str(status or "").strip()
     if status not in RESOLVED_STATUSES:
         raise ValueError(f"status must be one of {RESOLVED_STATUSES}")
